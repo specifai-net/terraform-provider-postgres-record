@@ -1,6 +1,6 @@
-module github.com/example/terraform-provider-postgresql
+module github.com/specifai-net/terraform-provider-postgres-record
 
-go 1.25.0
+go 1.25.8
 
 require (
 	github.com/hashicorp/terraform-plugin-framework v1.19.0

@@ -4,7 +4,7 @@ import (
 	"context"
 	"log"
 
-	"github.com/example/terraform-provider-postgresql/internal/provider"
+	"github.com/specifai-net/terraform-provider-postgres-record/internal/provider"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 )
 

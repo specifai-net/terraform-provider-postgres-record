@@ -11,7 +11,7 @@ vet:
 
 build:
 	mkdir -p build
-	go build -ldflags="-X main.version=dev" -o build/terraform-provider-postgresql .
+	go build -ldflags="-X main.version=dev" -o build/terraform-provider-postgres-record .
 
 clean:
 	rm -rf build
