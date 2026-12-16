@@ -2,8 +2,6 @@
 
 A small Terraform provider for managing **one row in an existing PostgreSQL table** as a Terraform resource.
 
-> This is a provider project template, not a provider already published in the Terraform Registry. The address `example/postgresql` is a placeholder namespace; change it before publishing.
-
 ## Resource
 
 The provider exposes `postgresql_record` with the following lifecycle:
@@ -140,18 +138,3 @@ After import, run `terraform plan` and add a matching `postgresql_record` config
 ## Security
 
 The SQL identifiers are double-quoted and escaped, and values are sent as parameters. Do not grant the provider role table ownership or broad database privileges unless operationally required. Use a dedicated role scoped to the target table.
-
-## Project layout
-
-```text
-.
-├── main.go
-├── internal/provider/provider.go
-├── internal/provider/record_resource.go
-├── internal/provider/record_resource_test.go
-└── examples/basic/
-```
-
-## Publishing
-
-Before publishing, replace `example/postgresql` and the Go module path with your organization/repository namespace, add a release process and signed provider packages, and test against the PostgreSQL versions and types you use. This starter is deliberately focused on row CRUD rather than database schema migrations.
