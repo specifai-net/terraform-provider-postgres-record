@@ -1,4 +1,4 @@
-# terraform-provider-postgresql
+# terraform-provider-postgres-record
 
 A small Terraform provider for managing **one row in an existing PostgreSQL table** as a Terraform resource.
 

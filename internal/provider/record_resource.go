@@ -37,6 +37,7 @@ type RecordResourceModel struct {
 	Table  types.String  `tfsdk:"table"`
 	Key    types.Dynamic `tfsdk:"key"`
 	Values types.Dynamic `tfsdk:"values"`
+	Row    types.Dynamic `tfsdk:"row"`
 }
 
 type importIdentifier struct {
@@ -88,6 +89,13 @@ func (r *RecordResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			"values": schema.DynamicAttribute{
 				Required:    true,
 				Description: "Object containing the non-key columns managed by Terraform. Primitive values, lists, and objects are supported. A null value writes SQL NULL.",
+			},
+			"row": schema.DynamicAttribute{
+				Computed:    true,
+				Description: "Full row read from the database after every create, update, and refresh. Includes columns with server-side defaults that are not listed in values.",
+				PlanModifiers: []planmodifier.Dynamic{
+					dynamicplanmodifier.UseStateForUnknown(),
+				},
 			},
 		},
 	}
@@ -180,15 +188,11 @@ func (r *RecordResource) Create(ctx context.Context, req resource.CreateRequest,
 		placeholders[i] = fmt.Sprintf("($%d::text)::%s", i+1, columnTypes[column])
 	}
 	qualifiedTable, _ := quoteQualified(data.Schema.ValueString(), data.Table.ValueString())
-	query := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", qualifiedTable, strings.Join(quotedColumns, ", "), strings.Join(placeholders, ", "))
+	query := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s) RETURNING to_jsonb(%s.*)", qualifiedTable, strings.Join(quotedColumns, ", "), strings.Join(placeholders, ", "), qualifiedTable)
 
-	tag, err := r.pool.Exec(ctx, query, params...)
-	if err != nil {
+	var raw []byte
+	if err := r.pool.QueryRow(ctx, query, params...).Scan(&raw); err != nil {
 		resp.Diagnostics.AddError("Unable to insert PostgreSQL row", err.Error())
-		return
-	}
-	if tag.RowsAffected() != 1 {
-		resp.Diagnostics.AddError("Unexpected INSERT result", fmt.Sprintf("Expected one inserted row, got %d.", tag.RowsAffected()))
 		return
 	}
 
@@ -197,7 +201,13 @@ func (r *RecordResource) Create(ctx context.Context, req resource.CreateRequest,
 		resp.Diagnostics.AddError("Unable to create resource identity", err.Error())
 		return
 	}
+	row, diags := decodeRowJSON(raw)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	data.ID = types.StringValue(id)
+	data.Row = row
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -263,7 +273,13 @@ func (r *RecordResource) Read(ctx context.Context, req resource.ReadRequest, res
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	fullRow, diags := jsonObjectToDynamic(row)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	data.Values = newValues
+	data.Row = fullRow
 	if data.ID.IsNull() || data.ID.IsUnknown() || data.ID.ValueString() == "" {
 		id, err := canonicalID(data.Schema.ValueString(), data.Table.ValueString(), keyFields)
 		if err != nil {
@@ -335,20 +351,24 @@ func (r *RecordResource) Update(ctx context.Context, req resource.UpdateRequest,
 		}
 		params = append(params, whereParams...)
 		qualifiedTable, _ := quoteQualified(data.Schema.ValueString(), data.Table.ValueString())
-		query := fmt.Sprintf("UPDATE %s SET %s WHERE %s", qualifiedTable, strings.Join(setParts, ", "), whereSQL)
-		tag, err := r.pool.Exec(ctx, query, params...)
-		if err != nil {
-			resp.Diagnostics.AddError("Unable to update PostgreSQL row", err.Error())
+		query := fmt.Sprintf("UPDATE %s SET %s WHERE %s RETURNING to_jsonb(%s.*)", qualifiedTable, strings.Join(setParts, ", "), whereSQL, qualifiedTable)
+		var raw []byte
+		if err := r.pool.QueryRow(ctx, query, params...).Scan(&raw); err != nil {
+			if err.Error() == "no rows in result set" {
+				resp.Diagnostics.AddError("PostgreSQL row not found", "The row disappeared before Terraform could update it.")
+			} else {
+				resp.Diagnostics.AddError("Unable to update PostgreSQL row", err.Error())
+			}
 			return
 		}
-		if tag.RowsAffected() == 0 {
-			resp.Diagnostics.AddError("PostgreSQL row not found", "The row disappeared before Terraform could update it.")
+		row, diags := decodeRowJSON(raw)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
 			return
 		}
-		if tag.RowsAffected() > 1 {
-			resp.Diagnostics.AddError("Non-unique key", fmt.Sprintf("The key matched %d rows; key must identify exactly one row.", tag.RowsAffected()))
-			return
-		}
+		data.Row = row
+	} else {
+		data.Row = prior.Row
 	}
 
 	data.ID = prior.ID
@@ -441,8 +461,21 @@ func (r *RecordResource) ImportState(ctx context.Context, req resource.ImportSta
 		Table:  types.StringValue(identifier.Table),
 		Key:    key,
 		Values: emptyValues,
+		Row:    types.DynamicNull(),
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+func decodeRowJSON(raw []byte) (types.Dynamic, diag.Diagnostics) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	row := make(map[string]any)
+	if err := decoder.Decode(&row); err != nil {
+		var diags diag.Diagnostics
+		diags.AddError("Unable to decode PostgreSQL row", err.Error())
+		return types.DynamicNull(), diags
+	}
+	return jsonObjectToDynamic(row)
 }
 
 func (r *RecordResource) fetchRow(ctx context.Context, schemaName, tableName string, keyFields map[string]attr.Value) (map[string]any, bool, error) {
@@ -491,37 +524,7 @@ func (r *RecordResource) fetchRow(ctx context.Context, schemaName, tableName str
 }
 
 func (r *RecordResource) loadColumnTypes(ctx context.Context, schemaName, tableName string) (map[string]string, error) {
-	const query = `
-SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod)
-FROM pg_catalog.pg_attribute AS a
-JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
-JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-WHERE n.nspname = $1
-  AND c.relname = $2
-  AND c.relkind IN ('r', 'p', 'f')
-  AND a.attnum > 0
-  AND NOT a.attisdropped
-ORDER BY a.attnum`
-	rows, err := r.pool.Query(ctx, query, schemaName, tableName)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	columnTypes := make(map[string]string)
-	for rows.Next() {
-		var name, dataType string
-		if err := rows.Scan(&name, &dataType); err != nil {
-			return nil, err
-		}
-		columnTypes[name] = dataType
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(columnTypes) == 0 {
-		return nil, fmt.Errorf("table %s.%s was not found or has no visible columns", schemaName, tableName)
-	}
-	return columnTypes, nil
+	return loadColumnTypes(ctx, r.pool, schemaName, tableName)
 }
 
 func validateRecordFields(schemaName, tableName string, keyFields, valueFields map[string]attr.Value) error {

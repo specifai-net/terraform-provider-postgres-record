@@ -74,6 +74,7 @@ func (p *PostgreSQLProvider) Configure(ctx context.Context, req provider.Configu
 	}
 
 	resp.ResourceData = pool
+	resp.DataSourceData = pool
 }
 
 func (p *PostgreSQLProvider) Resources(_ context.Context) []func() resource.Resource {
@@ -83,7 +84,10 @@ func (p *PostgreSQLProvider) Resources(_ context.Context) []func() resource.Reso
 }
 
 func (p *PostgreSQLProvider) DataSources(_ context.Context) []func() datasource.DataSource {
-	return nil
+	return []func() datasource.DataSource{
+		NewRecordDataSource,
+		NewRecordsDataSource,
+	}
 }
 
 func getPool(data any) (*pgxpool.Pool, error) {
